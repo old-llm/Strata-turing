@@ -47,47 +47,117 @@ inline __m256 acc_step(__m256 acc, float D, __m256i lanes) { return _mm256_fmadd
 // ============================================================================================================================================
 // Q4_K x Q8_K
 // ============================================================================================================================================
-void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float* res) {
-    const uint8_t* xr = (const uint8_t*)x;
+namespace {
+
+// Q4_K 6-bit scales and mins of one weight block into sc32[8] (scale j in both halves of a word); mm is returned.
+inline __m256i q4k_dec(const uint8_t* xb, uint32_t* sc32) {
+    const uint32_t u0 = ld32(xb + 4), u1 = ld32(xb + 8), u2 = ld32(xb + 12);
+    const uint32_t sc_lo = u0 & 0x3f3f3f3fu, m_lo = u1 & 0x3f3f3f3fu;
+    const uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | (((u0 >> 6) & 0x03030303u) << 4);
+    const uint32_t m_hi = ((u2 >> 4) & 0x0f0f0f0fu) | (((u1 >> 6) & 0x03030303u) << 4);
+    const __m256i scd = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)((uint64_t)sc_lo | ((uint64_t)sc_hi << 32))));
+    _mm256_store_si256((__m256i*)sc32, _mm256_or_si256(scd, _mm256_slli_epi32(scd, 16)));
+    return _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)((uint64_t)m_lo | ((uint64_t)m_hi << 32))));
+}
+
+// The 8-token tile is split into groups of 4: a group's 4 acc + 4 accm vectors (and the two weight-nibble
+// vectors of the current sub-block pair) fit in the 16 ymm registers, so the accumulators stay in registers across
+// the block sweep instead of living in a stack array.  Each token keeps its own ordered float chain (blocks
+// ascending, one FMA into acc and one into accm per block, then tree8 - tree4_even); no float operation combines
+// two tokens, so regrouping tokens cannot change any token's bits.
+inline void q4k_dot4(const uint8_t* xr, int nb, const void* const* act, int t0, float* res) {
     const __m256i lowmask = _mm256_set1_epi8(0x0f);
-    __m256 acc[8], accm[8];
-    for (int t = 0; t < nt; ++t) acc[t] = accm[t] = _mm256_setzero_ps();
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    __m256 c0 = _mm256_setzero_ps(), c1 = _mm256_setzero_ps(), c2 = _mm256_setzero_ps(), c3 = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
         const uint8_t* xb = xr + (size_t)i * 144;
-        // 6-bit scales and mins (12 bytes): sc32[j] = scale j in both halves of a 32-bit word, mm = the mins as 32-bit words
-        const uint32_t u0 = ld32(xb + 4), u1 = ld32(xb + 8), u2 = ld32(xb + 12);
-        const uint32_t sc_lo = u0 & 0x3f3f3f3fu, m_lo = u1 & 0x3f3f3f3fu;
-        const uint32_t sc_hi = (u2 & 0x0f0f0f0fu) | (((u0 >> 6) & 0x03030303u) << 4);
-        const uint32_t m_hi = ((u2 >> 4) & 0x0f0f0f0fu) | (((u1 >> 6) & 0x03030303u) << 4);
-        const __m256i scd = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)((uint64_t)sc_lo | ((uint64_t)sc_hi << 32))));
         alignas(32) uint32_t sc32[8];
-        _mm256_store_si256((__m256i*)sc32, _mm256_or_si256(scd, _mm256_slli_epi32(scd, 16)));
-        const __m256i mm = _mm256_cvtepu8_epi32(_mm_cvtsi64_si128((long long)((uint64_t)m_lo | ((uint64_t)m_hi << 32))));
-        // the weights' nibbles, unpacked once for all tokens: sub-block 2g from the low and 2g + 1 from the high nibbles of qs[32g .. 32g+31]
-        __m256i w[8];
+        const __m256i mm = q4k_dec(xb, sc32);
+        const float dw = h2f(ld16(xb)), dmin = h2f(ld16(xb + 2));
+        const uint8_t* y0 = (const uint8_t*)act[t0 + 0] + (size_t)i * 292;
+        const uint8_t* y1 = (const uint8_t*)act[t0 + 1] + (size_t)i * 292;
+        const uint8_t* y2 = (const uint8_t*)act[t0 + 2] + (size_t)i * 292;
+        const uint8_t* y3 = (const uint8_t*)act[t0 + 3] + (size_t)i * 292;
+        __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256(), s2 = _mm256_setzero_si256(), s3 = _mm256_setzero_si256();
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
         for (int g = 0; g < 4; ++g) {
             const __m256i q = ld256(xb + 16 + 32 * g);
-            w[2 * g] = _mm256_and_si256(q, lowmask);
-            w[2 * g + 1] = _mm256_and_si256(_mm256_srli_epi16(q, 4), lowmask);
+            const __m256i wl = _mm256_and_si256(q, lowmask);
+            const __m256i wh = _mm256_and_si256(_mm256_srli_epi16(q, 4), lowmask);
+            const __m256i scl = _mm256_set1_epi32((int)sc32[2 * g]);
+            const __m256i sch = _mm256_set1_epi32((int)sc32[2 * g + 1]);
+            const int o1 = 4 + 64 * g, o2 = o1 + 32;
+            s0 = _mm256_add_epi32(s0, _mm256_add_epi32(madd_group(wl, ld256(y0 + o1), scl), madd_group(wh, ld256(y0 + o2), sch)));
+            s1 = _mm256_add_epi32(s1, _mm256_add_epi32(madd_group(wl, ld256(y1 + o1), scl), madd_group(wh, ld256(y1 + o2), sch)));
+            s2 = _mm256_add_epi32(s2, _mm256_add_epi32(madd_group(wl, ld256(y2 + o1), scl), madd_group(wh, ld256(y2 + o2), sch)));
+            s3 = _mm256_add_epi32(s3, _mm256_add_epi32(madd_group(wl, ld256(y3 + o1), scl), madd_group(wh, ld256(y3 + o2), sch)));
         }
-        const float dw = h2f(ld16(xb)), dmin = h2f(ld16(xb + 2));
-        for (int t = 0; t < nt; ++t) {
-            const uint8_t* yb = (const uint8_t*)act[t] + (size_t)i * 292;
-            const float da = ldf(yb);
-            __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
-            for (int g = 0; g < 4; ++g) {
-                s0 = _mm256_add_epi32(s0, madd_group(w[2 * g], ld256(yb + 4 + 64 * g), _mm256_set1_epi32((int)sc32[2 * g])));
-                s1 = _mm256_add_epi32(s1, madd_group(w[2 * g + 1], ld256(yb + 4 + 64 * g + 32), _mm256_set1_epi32((int)sc32[2 * g + 1])));
-            }
-            acc[t] = acc_step(acc[t], dw * da, _mm256_add_epi32(s0, s1));
-            // min lanes: m_j * (bsums[2j] + bsums[2j+1]) with the pair added as 16-bit integers; lane k = j = 2k and 2k + 1 added
-            const __m256i bs = ld256(yb + 260);
-            const __m256i p = _mm256_madd_epi16(_mm256_add_epi16(bs, _mm256_srli_epi32(bs, 16)), mm);
-            const __m256i v = _mm256_add_epi32(p, _mm256_srli_epi64(p, 32));
-            accm[t] = _mm256_fmadd_ps(_mm256_set1_ps(dmin * da), _mm256_cvtepi32_ps(v), accm[t]);
-        }
+        const float d0 = ldf(y0);
+        const float d1 = ldf(y1);
+        const float d2 = ldf(y2);
+        const float d3 = ldf(y3);
+        a0 = acc_step(a0, dw * d0, s0);
+        a1 = acc_step(a1, dw * d1, s1);
+        a2 = acc_step(a2, dw * d2, s2);
+        a3 = acc_step(a3, dw * d3, s3);
+        const __m256i b0 = ld256(y0 + 260);
+        const __m256i b1 = ld256(y1 + 260);
+        const __m256i b2 = ld256(y2 + 260);
+        const __m256i b3 = ld256(y3 + 260);
+        const __m256i p0 = _mm256_madd_epi16(_mm256_add_epi16(b0, _mm256_srli_epi32(b0, 16)), mm);
+        const __m256i p1 = _mm256_madd_epi16(_mm256_add_epi16(b1, _mm256_srli_epi32(b1, 16)), mm);
+        const __m256i p2 = _mm256_madd_epi16(_mm256_add_epi16(b2, _mm256_srli_epi32(b2, 16)), mm);
+        const __m256i p3 = _mm256_madd_epi16(_mm256_add_epi16(b3, _mm256_srli_epi32(b3, 16)), mm);
+        c0 = _mm256_fmadd_ps(_mm256_set1_ps(dmin * d0), _mm256_cvtepi32_ps(_mm256_add_epi32(p0, _mm256_srli_epi64(p0, 32))), c0);
+        c1 = _mm256_fmadd_ps(_mm256_set1_ps(dmin * d1), _mm256_cvtepi32_ps(_mm256_add_epi32(p1, _mm256_srli_epi64(p1, 32))), c1);
+        c2 = _mm256_fmadd_ps(_mm256_set1_ps(dmin * d2), _mm256_cvtepi32_ps(_mm256_add_epi32(p2, _mm256_srli_epi64(p2, 32))), c2);
+        c3 = _mm256_fmadd_ps(_mm256_set1_ps(dmin * d3), _mm256_cvtepi32_ps(_mm256_add_epi32(p3, _mm256_srli_epi64(p3, 32))), c3);
     }
-    for (int t = 0; t < nt; ++t) res[t] = tree8(acc[t]) - tree4_even(accm[t]);
+    res[t0 + 0] = tree8(a0) - tree4_even(c0);
+    res[t0 + 1] = tree8(a1) - tree4_even(c1);
+    res[t0 + 2] = tree8(a2) - tree4_even(c2);
+    res[t0 + 3] = tree8(a3) - tree4_even(c3);
+}
+
+// A tail token (nt % 4): the single-token shape of the kernel, its block order unchanged.
+inline void q4k_dot1(const uint8_t* xr, int nb, const void* const* act, int t0, float* res) {
+    const __m256i lowmask = _mm256_set1_epi8(0x0f);
+    __m256 acc = _mm256_setzero_ps(), accm = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t* xb = xr + (size_t)i * 144;
+        alignas(32) uint32_t sc32[8];
+        const __m256i mm = q4k_dec(xb, sc32);
+        const uint8_t* yb = (const uint8_t*)act[t0] + (size_t)i * 292;
+        __m256i s0 = _mm256_setzero_si256(), s1 = _mm256_setzero_si256();
+#if defined(__GNUC__) && !defined(__clang__)
+#pragma GCC unroll 1
+#endif
+        for (int g = 0; g < 4; ++g) {
+            const __m256i q = ld256(xb + 16 + 32 * g);
+            const __m256i wl = _mm256_and_si256(q, lowmask);
+            const __m256i wh = _mm256_and_si256(_mm256_srli_epi16(q, 4), lowmask);
+            s0 = _mm256_add_epi32(s0, madd_group(wl, ld256(yb + 4 + 64 * g), _mm256_set1_epi32((int)sc32[2 * g])));
+            s1 = _mm256_add_epi32(s1, madd_group(wh, ld256(yb + 4 + 64 * g + 32), _mm256_set1_epi32((int)sc32[2 * g + 1])));
+        }
+        const float da = ldf(yb);
+        acc = acc_step(acc, h2f(ld16(xb)) * da, _mm256_add_epi32(s0, s1));
+        const __m256i bs = ld256(yb + 260);
+        const __m256i p = _mm256_madd_epi16(_mm256_add_epi16(bs, _mm256_srli_epi32(bs, 16)), mm);
+        const __m256i v = _mm256_add_epi32(p, _mm256_srli_epi64(p, 32));
+        accm = _mm256_fmadd_ps(_mm256_set1_ps(h2f(ld16(xb + 2)) * da), _mm256_cvtepi32_ps(v), accm);
+    }
+    res[t0] = tree8(acc) - tree4_even(accm);
+}
+
+}  // namespace
+
+void q4k_dot(const block_q4_K* x, int nb, const void* const* act, int nt, float* res) {
+    const uint8_t* xr = (const uint8_t*)x;
+    int t0 = 0;
+    for (; t0 + 4 <= nt; t0 += 4) q4k_dot4(xr, nb, act, t0, res);
+    for (; t0 < nt; ++t0) q4k_dot1(xr, nb, act, t0, res);
 }
 
 // ============================================================================================================================================
