@@ -1,0 +1,20 @@
+[
+ {
+  "file": "strata",
+  "kind": "elf",
+  "id": "0f2c5d4e3811a55b715f6a4c220b6c5e01701459",
+  "sha256": "f07112086e96eb15b6104c1c456e380c38f526d62f69de479f82498755bffd00",
+  "symbols": "strata.debug",
+  "symbols_sha256": "4f329940db6bf3462ef276f9498cbf11269a62a566118c1490614057986dff63",
+  "symbols_bytes": 232589760
+ },
+ {
+  "file": "strata-vision",
+  "kind": "elf",
+  "id": "8e37e1230437c3ea96fb154169b1fb45165d296e",
+  "sha256": "1e0776d486ddceb637678145d2d32a9e7870ca21f789e648bf1d280c1545ce39",
+  "symbols": "strata-vision.debug",
+  "symbols_sha256": "2a18fd06ffd4a99a1221e3efed02717a31573748f6bd49df59d15ab9e1e1e583",
+  "symbols_bytes": 6326560
+ }
+]
